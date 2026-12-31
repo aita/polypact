@@ -42,6 +42,7 @@ skip /[ \n]+/
 
 start unit
 start whole
+start loops
 
 #[check(lint)]
 rule unit = | xs=list(item) -> Unit { items: xs, count: total() }
@@ -72,6 +73,59 @@ rule right = | x=one ";" -> [x] | x=one "," xs=right -> [x, ..xs]
 // Lists of lists that grow; and one that starts with the list of another rule
 rule nested = | xs=front "<" -> [xs] | all=nested xs=back "<" -> [xs, ..all]
 rule picked = | xs=front -> xs | xs=picked ";" x=one -> xs ++ [x]
+
+// Loops that add to the front of a list, which gather what is new
+rule loops =
+  | xs=list(NUM) ->
+      [
+        turn(xs, [0]),
+        joined([xs, [7, 8], [], xs], xs),
+        pairs(xs, []),
+        some_of(xs, [], xs),
+        last_first(xs, []),
+        swapped(xs, [], 1, 2),
+        // and those that look at it on the way
+        no_twins(xs, []),
+        sizes(xs, []),
+        started_again(xs, [])
+      ]
+
+fn turn(xs: List<int>, acc: List<int>) -> List<int> =
+  match xs with [] -> acc | [x, ..r] -> turn(r, [x, ..acc])
+fn joined(xss: List<List<int>>, acc: List<int>) -> List<int> =
+  match xss with [] -> acc | [xs, ..r] -> joined(r, xs ++ acc)
+// Several at once, the first of which fails first
+fn pairs(xs: List<int>, acc: List<int>) -> List<int> =
+  match xs with
+  | [x, y, ..r] -> pairs(r, [checked(x), checked(y), 0, ..acc])
+  | _ -> [len(acc), ..acc]
+fn checked(x: int) -> int = if x > 99 then fail("over: " ++ int_to_string(x)) else x
+// Not always; and two lists, the ends of which are not alike
+fn some_of(xs: List<int>, a: List<int>, b: List<int>) -> List<int> =
+  match xs with
+  | [] -> a ++ b
+  | [1, ..] -> if len(a) > 1 then a else reverse(b)
+  | [2, ..r] -> some_of(r, a, b)
+  | [x, ..r] -> some_of(r, if x > 20 then [x, ..a] else a, if x > 20 then b else [x, x + 1, ..b])
+fn last_first(xs: List<int>, acc: List<int>) -> List<int> =
+  match xs with
+  | [] -> match acc with [] -> [] | [x, ..r] -> [x, x, ..reverse(r)]
+  | [x, ..r] -> last_first(r, [x, ..acc])
+// The other parameters need each other's old values, and the list both
+fn swapped(xs: List<int>, acc: List<int>, a: int, b: int) -> List<int> =
+  match xs with [] -> acc | [x, ..r] -> swapped(r, [a - b, x, ..acc], b, a)
+fn no_twins(xs: List<int>, acc: List<int>) -> List<int> =
+  match (xs, acc) with
+  | ([], _) -> acc
+  | ([x, ..r], [y, ..]) if x == y -> no_twins(r, acc)
+  | ([x, ..r], _) -> no_twins(r, [x, ..acc])
+fn sizes(xs: List<int>, acc: List<int>) -> List<int> =
+  match xs with [] -> acc | [_, ..r] -> sizes(r, [len(acc), ..acc])
+fn started_again(xs: List<int>, acc: List<int>) -> List<int> =
+  match xs with
+  | [] -> acc
+  | [2, ..r] -> started_again(r, [2])
+  | [x, ..r] -> started_again(r, [x, ..acc])
 
 fn lint(u: Unit) -> () =
   match u.items with [] -> warning(NoItems, "nothing") | _ -> each(u.items, map_empty())

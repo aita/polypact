@@ -133,7 +133,6 @@ const DIALECT_KINDS: &[Kind] = &[
 const KNOWN: &[(&str, &str, &str)] = &[
     // DESIGN.md section 6.2
     ("ts", "prepending", "a list that users see is an array, which `[x, ..xs]` copies"),
-    ("plain python", "prepending", "a list is a `list`, which `[x, ..xs]` copies"),
     // (C++ and Cython too)
     ("c", "search for a long text", "the search compares at each place; in most specs what is looked for is a short literal"),
     ("ocaml", "search for a long text", "as in C"),

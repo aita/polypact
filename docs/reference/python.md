@@ -388,11 +388,12 @@ What is different:
   in options are refused.
 - Functions of the spec recurse as deep as the values that they walk, and the module does not change
   Python's limit: see [below](#deep-nesting).
-- `[x, ..xs]` in a function makes a copy of `xs`, so the time to build a list in this way grows with the
+- `[x, ..xs]` in a function makes a copy of `xs`, so the time to build a list in this way can grow with the
   square of its length: 0.2 seconds for 10,000 elements, 4 seconds for 30,000. So does that of a function
-  that calls itself with the rest of a list, unless this is the last thing that it does. Comprehensions,
-  lists such as `stmt*`, and rules that add to their own list (`xs=items x=item -> [x, ..xs]`) are not
-  affected.
+  that calls itself with the rest of a list, unless this is the last thing that it does. Not affected are
+  - comprehensions, lists such as `stmt*`, and rules that add to their own list (`xs=items x=item -> [x, ..xs]`),
+  - functions that call themselves as the last thing they do with `[x, ..acc]` or `xs ++ acc` for a parameter `acc`,
+    if they look at `acc` only where they do not call themselves. A list in a record or a tuple is copied.
 
 Without a compiler such a module takes about one and a half times as long as the usual one.
 

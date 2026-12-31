@@ -408,6 +408,9 @@ struct Body<'a> {
     copied: HashSet<VarId>,
     /// In a function of a plain module that makes the list of a comprehension: the parameter with that list
     done: Option<VarId>,
+    /// In a loop of a plain module, the lists that it only adds to, at the front: the parameter, and the
+    /// variable with what is new, backwards, and its own name. The two are put together where the loop ends
+    gathered: HashMap<VarId, (String, String)>,
     /// In an action of a plain module: the symbols whose lists are backwards on the stack
     backwards: Vec<usize>,
     /// and, if the list that it makes grows there, how, and the parameter that it is added to
@@ -449,6 +452,7 @@ impl<'a> Body<'a> {
             rests: HashMap::new(),
             copied: if x.plain.is_some() { flow::copied(f) } else { HashSet::new() },
             done: None,
+            gathered: HashMap::new(),
             backwards: vec![],
             grows: None,
         }
@@ -512,6 +516,15 @@ impl<'a> Body<'a> {
                 let start = self.fresh("_i");
                 self.line(format!("{} = 0  # where the rest of {} starts", start, name));
                 self.rests.insert(p.var, (name, start, 0));
+            }
+            for (i, p) in f.params.iter().enumerate().filter(|_| self.x.plain.is_some()) {
+                if self.gathers(i) {
+                    let name = self.names[p.var.index()].clone();
+                    let new = self.fresh("_new");
+                    self.line(format!("{}: {} = []  # what comes before {}, backwards", new, self.x.ann(self.ty(p.var)), name));
+                    self.names[p.var.index()] = format!("([*{}[::-1], *{}] if len({}) > 0 else {})", new, name, new, name);
+                    self.gathered.insert(p.var, (new, name));
+                }
             }
             self.line("while True:");
             self.indent += 1;
@@ -652,7 +665,11 @@ impl<'a> Body<'a> {
 
     fn stms(&mut self, stms: &[Stm]) {
         let (shared, subjects) = (self.shared.len(), self.subjects.len());
+        let mut whole = vec![];
         for (k, s) in stms.iter().enumerate() {
+            if !self.gathered.is_empty() && ends(&stms[k..]) {
+                whole.extend(self.put_together(&stms[k..]));
+            }
             if let Stm::If(arms, _) = s {
                 self.share(arms, &stms[k..]);
             }
@@ -660,6 +677,26 @@ impl<'a> Body<'a> {
         }
         self.shared.truncate(shared);
         self.subjects.truncate(subjects);
+        for (v, list, name) in whole {
+            self.gathered.insert(v, list);
+            self.names[v.index()] = name;
+        }
+    }
+
+    /// Before statements after which the loop does not go on: the lists that were gathered and that they read, whole.
+    /// What to set back after them
+    fn put_together(&mut self, stms: &[Stm]) -> Vec<(VarId, (String, String), String)> {
+        let reads = self.reads(stms);
+        let params = self.f.params.iter().map(|p| p.var).filter(|v| reads.iter().any(|r| r.var == *v));
+        let mut out = vec![];
+        for v in params {
+            let Some((new, name)) = self.gathered.remove(&v) else { continue };
+            self.line(format!("if len({}) > 0:", new));
+            self.line(format!("    {} = [*{}[::-1], *{}]", name, new, name));
+            let whole = std::mem::replace(&mut self.names[v.index()], name.clone());
+            out.push((v, (new, name), whole));
+        }
+        out
     }
 
     /// A block of its own
@@ -767,11 +804,20 @@ impl<'a> Body<'a> {
                     let walked = |i: &usize| self.rests.get(&self.f.params[*i].var);
                     let name = |i: &usize| walked(i).map_or_else(|| self.names[self.f.params[*i].var.index()].clone(), |r| r.1.clone());
                     let next = |i: &usize, a: &Atom| if walked(i).is_some() { start(&self.rest(std::slice::from_ref(a), &Path { on: 0, steps: vec![] }).expect("a rest")) } else { self.atom(a).s };
-                    if let Move::Set(i, a) = m {
-                        if let Some(lines) = self.pushed(a).filter(|_| self.done == Some(self.f.params[*i].var)) {
-                            lines.into_iter().for_each(|l| self.line(l));
-                            continue;
+                    if let Move::Set(i, a) | Move::Hold(i, a) = m {
+                        // (No other value reads a list that is gathered, so it need not be held)
+                        let list = self.f.params[*i].var;
+                        let gathered = self.gathered.contains_key(&list);
+                        if gathered || self.done == Some(list) && matches!(m, Move::Set(..)) {
+                            if let Some(lines) = self.pushed(a, list) {
+                                lines.into_iter().for_each(|l| self.line(l));
+                                continue;
+                            }
+                            assert!(!gathered, "`gathers` has seen that the loop only adds to the list");
                         }
+                    }
+                    if matches!(m, Move::Take(i) if self.gathered.contains_key(&self.f.params[*i].var)) {
+                        continue;
                     }
                     let s = match m {
                         Move::Set(i, a) => format!("{} = {}", name(i), next(i, a)),
@@ -1165,23 +1211,94 @@ impl<'a> Body<'a> {
         names.iter().zip(fields.iter().zip(xs)).map(|(n, (f, a))| format!("{}={}", n, value(f, a))).collect()
     }
 
-    /// The lines that put elements on the list of a comprehension, if that is all that happens to it
-    fn pushed(&self, a: &Atom) -> Option<Vec<String>> {
-        if self.is_done(a) {
-            return Some(vec![]);
+    /// Whether the loop of a function only adds to the front of this parameter, a list, and looks at it only
+    /// where it ends: then the elements can be gathered in a list that grows. (`[x, ..xs]` is a copy)
+    fn gathers(&self, i: usize) -> bool {
+        fn again(b: &Block) -> bool {
+            matches!(b.end, End::Again(_)) || b.end.branches().into_iter().any(again)
         }
-        match self.plan.def(a.var().filter(|v| self.done.is_some() && self.plan.place(*v) == Place::InPlace)?) {
-            Def::Op(Op::Prepend(xs, rest)) if self.is_done(rest) => Some(xs.iter().rev().map(|x| format!("{}.append({})", self.atom(rest).s, self.atom(x).s)).collect()),
-            Def::Join(end) => self.pushed_end(end),
+        /// How often blocks read it after which the loop does not go on
+        fn at_end(b: &Block, v: VarId) -> usize {
+            if again(b) { b.end.branches().into_iter().map(|b| at_end(b, v)).sum() } else { uses(b, v) }
+        }
+        fn uses(b: &Block, v: VarId) -> usize {
+            struct Uses(VarId, usize);
+            impl Visit for Uses {
+                fn atom(&mut self, a: &Atom) {
+                    self.1 += (a.var() == Some(self.0)) as usize;
+                }
+            }
+            let mut uses = Uses(v, 0);
+            b.visit(&mut uses);
+            uses.1
+        }
+        fn values<'f>(b: &'f Block, i: usize, out: &mut Vec<&'f Atom>) {
+            if let End::Again(xs) = &b.end {
+                out.extend(xs.iter().filter(|x| x.0 == i).map(|x| &x.1));
+            }
+            b.end.branches().into_iter().for_each(|b| values(b, i, out));
+        }
+        let (body, p) = (&self.f.body, &self.f.params[i]);
+        if !p.assigned || p.walked || self.done == Some(p.var) || !matches!(self.x.types().get(self.ty(p.var)), Type::List(_)) {
+            return false;
+        }
+        let mut given = vec![];
+        values(body, i, &mut given);
+        let Some(added) = given.into_iter().map(|a| self.adds_to(a, p.var).filter(|x| x.1).map(|x| x.0)).sum::<Option<usize>>() else { return false };
+        added + at_end(body, p.var) == uses(body, p.var)
+    }
+
+    /// If the value is the list with more at its front, as `pushed` can print it: how often it reads the list, and
+    /// whether there can be more
+    fn adds_to(&self, a: &Atom, list: VarId) -> Option<(usize, bool)> {
+        if a.var() == Some(list) {
+            return Some((1, false));
+        }
+        match self.plan.def(a.var().filter(|v| self.plan.place(*v) == Place::InPlace)?) {
+            Def::Op(Op::Prepend(_, rest)) if rest.var() == Some(list) => Some((1, true)),
+            Def::Op(Op::Prim(Prim::Append, xs)) if xs[1].var() == Some(list) => Some((1, true)),
+            Def::Join(end) => self.end_adds_to(end, list),
             _ => None,
         }
     }
 
-    fn pushed_end(&self, x: &End) -> Option<Vec<String>> {
+    fn end_adds_to(&self, x: &End, list: VarId) -> Option<(usize, bool)> {
         match x {
-            End::Yield(xs) => self.pushed(&xs[0]),
+            End::Yield(xs) => self.adds_to(&xs[0], list),
+            End::If { then, else_, .. } => {
+                let (a, b) = (self.end_adds_to(&then.end, list)?, self.end_adds_to(&else_.end, list)?);
+                (a.1 || b.1).then_some((a.0 + b.0, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// The lines that put elements on the list of a comprehension, or on one that is gathered, if that is all that
+    /// happens to it
+    fn pushed(&self, a: &Atom, list: VarId) -> Option<Vec<String>> {
+        if a.var() == Some(list) {
+            return Some(vec![]);
+        }
+        let to = self.gathered.get(&list).map_or(&self.names[list.index()], |g| &g.0);
+        match self.plan.def(a.var().filter(|v| self.plan.place(*v) == Place::InPlace)?) {
+            Def::Op(Op::Prepend(xs, rest)) if rest.var() == Some(list) => Some(vec![match &xs[..] {
+                [x] => format!("{}.append({})", to, self.atom(x).s),
+                // (They are computed in the order in which they are written)
+                xs => format!("{}.extend([{}][::-1])", to, self.atoms(xs).join(", ")),
+            }]),
+            Def::Op(Op::Prim(Prim::Append, xs)) if xs[1].var() == Some(list) && self.gathered.contains_key(&list) => {
+                Some(vec![format!("{}.extend({}[::-1])", to, self.typed(&xs[0]).at(POSTFIX))])
+            }
+            Def::Join(end) => self.pushed_end(end, list),
+            _ => None,
+        }
+    }
+
+    fn pushed_end(&self, x: &End, list: VarId) -> Option<Vec<String>> {
+        match x {
+            End::Yield(xs) => self.pushed(&xs[0], list),
             End::If { cond, then, else_ } => {
-                let (then, else_) = (self.pushed_end(&then.end)?, self.pushed_end(&else_.end)?);
+                let (then, else_) = (self.pushed_end(&then.end, list)?, self.pushed_end(&else_.end, list)?);
                 let inner = |b: Vec<String>| b.into_iter().map(|l| format!("    {}", l));
                 let cond = self.atom(cond);
                 Some(match (then.is_empty(), else_.is_empty()) {
@@ -1943,6 +2060,19 @@ impl<'a> Body<'a> {
         }
         e(format!("{}getattr({}, \"loc\")", s, v), TERNARY).any(true)
     }
+}
+
+/// Whether the function returns or fails in these statements, whichever way they go
+fn ends(stms: &[Stm]) -> bool {
+    fn goes_on(stms: &[Stm]) -> bool {
+        stms.iter().any(|s| match s {
+            Stm::Again(_) | Stm::Break(_) => true,
+            Stm::If(arms, other) => arms.iter().any(|a| goes_on(&a.1)) || goes_on(other),
+            Stm::Block(_, b) | Stm::Report { body: b, .. } => goes_on(b),
+            _ => false,
+        })
+    }
+    !flow::falls(stms) && !goes_on(stms)
 }
 
 /// The index at which a rest starts

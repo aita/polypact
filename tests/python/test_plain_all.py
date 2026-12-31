@@ -77,12 +77,13 @@ texts += [" ".join(rand.choices(words, k=rand.randint(1, 9))) for _ in range(400
 for _ in range(300):
     items = rand.choices(("1", "2", "A", "b"), k=rand.randint(1, 6))
     texts.append(rand.choice(("<{}>", "[{}]", "({};)", "{{{}<}}", "{{<{}<}}", "?{}?")).format("".join(x + rand.choice((" ", ",", ",", ";")) for x in items)[:-1]))
+texts += [" ".join(rand.choices(("1", "2", "2", "13", "31", "40", "99", "100"), (1, 4, 4, 4, 4, 4, 4, 0.3), k=k)) for k in range(12) for _ in range(20)]
 seen, good = set(), 0
 for text in texts:
     # Without the start and the end of an item: a list alone
     text = text if text.endswith((";", ">", "]", ")", "}", "?")) or rand.random() < 0.5 else text + ";"
     for std, more in configs:
-        for start in ("unit", "whole"):
+        for start in ("unit", "whole", "loops"):
             # (The usual module says which other configuration accepts the text)
             want, got = usual(start, text, std, more), plain(start, text, std, more)
             if isinstance(want[1], str) and "requires " in want[1]:
@@ -176,6 +177,30 @@ for i in range(2000):
     assert dict(some.items()) == d and len(some) == len(d) and all(some.get(a) == d.get(a) for a in "abcdef")
 for some, d in maps:
     assert dict(some.items()) == d
+
+# A loop that gathers a list leaves the one that it was given as it is
+given = [1, 2]
+assert p._fn_turn([3, 4], given) == [4, 3, 1, 2] and p._fn_joined([[3, 4], [5]], given) == [5, 3, 4, 1, 2] and given == [1, 2]
+
+# and takes time in proportion to the length
+numbers = list(range(16000))
+loops = {
+    "turn": lambda n: p._fn_turn(numbers[:n], []),
+    "joined": lambda n: p._fn_joined([[k] for k in range(n)], []),
+    "some_of": lambda n: p._fn_some_of([k + 3 for k in range(n)], [], []),
+    "swapped": lambda n: p._fn_swapped(numbers[:n], [], 1, 2),
+}
+for name, loop in loops.items():
+    for attempt in range(5):
+        times = []
+        for n in (2000, 16000):
+            t = time.process_time()
+            assert len(loop(n)) >= n
+            times.append(time.process_time() - t)
+        if times[1] < 20 * times[0]:
+            break
+    else:
+        raise AssertionError((name, times))
 
 # A rule that adds to its own list takes time in proportion to the length
 for one, many in (("<{}>", "1 "), ("[1{}]", ",1"), ("({}1;)", "1,")):
